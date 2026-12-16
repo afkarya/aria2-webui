@@ -1,5 +1,6 @@
 .env
 aria_tasks.json
+*.aria2-session
 __pycache__/
 *.pyc
 *.pyo

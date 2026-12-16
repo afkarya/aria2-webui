@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Aria2 Scheduler</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%23101318'/><path d='M8 4v7m-3-3 3 3 3-3M4 13h8' fill='none' stroke='%238cb3f4' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5'/></svg>">
+    <link rel="stylesheet" href="static/app.css">
+    <!-- PREVIEW_FIXTURE -->
+</head>
+<body>
+
+<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m18 6-12 12M6 6l12 12"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m16 4 4 4M4 20l4-.8L19 8a2.1 2.1 0 0 0-3-3L5 16z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 12v6M9 15l3 3 3-3"/></symbol>
+    <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="i-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></symbol>
+    <symbol id="i-circle-close" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></symbol>
+</svg>
+
+<div id="toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
+
+<section class="card card--form" id="form-card" aria-labelledby="form-title">
+    <button id="settings-btn" class="icon-btn" type="button" title="Download settings" aria-label="Open download settings" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24"><use href="#i-settings"></use></svg></button>
+    <div class="card-head">
+        <h2 id="form-title">New task</h2>
+        <p>Add links and choose where to save them.</p>
+    </div>
+
+    <div class="field">
+        <label for="dest_folder">Destination folder<span class="label-hint">Tab to complete</span></label>
+        <div class="path-input-group">
+            <input type="text" id="dest_folder" autocomplete="off" spellcheck="false" placeholder="/home/user/Downloads" aria-describedby="path-status">
+            <button type="button" class="inline-btn" id="btn-history" title="Recent paths" aria-label="Recent paths" onclick="togglePathHistory()"><svg class="icon icon--small" viewBox="0 0 24 24"><use href="#i-chevron-down"></use></svg></button>
+            <button type="button" class="inline-btn btn-reuse" id="btn-reuse" title="Reload last used path" aria-label="Reload last used path" onclick="reuseLastPath()" hidden><svg class="icon icon--small" viewBox="0 0 24 24"><use href="#i-refresh"></use></svg> Reuse</button>
+            <div class="path-history-drop" id="path-history-drop"></div>
+        </div>
+        <div id="path-status" class="path-status" role="status">
+            <strong><svg class="icon icon--small" viewBox="0 0 24 24"><use href="#i-alert"></use></svg>Path doesn't exist.</strong>
+            <button type="button" class="btn-create" onclick="createPath()">Create folder</button>
+        </div>
+        <div id="suggestion-box" class="suggestions" aria-label="Path suggestions"></div>
+    </div>
+
+    <div class="field">
+        <label for="urls">Download links<span class="label-hint">one per line</span></label>
+        <div class="editor" id="url-editor">
+            <div class="editor-gutter" id="url-gutter" aria-hidden="true"></div>
+            <textarea id="urls" rows="5" wrap="off" spellcheck="false" placeholder="https://example.com/file1&#10;https://example.com/file2" aria-describedby="url-count"></textarea>
+        </div>
+        <div class="field-foot">
+            <div class="url-count" id="url-count" aria-live="polite"></div>
+            <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> to start</span>
+        </div>
+    </div>
+
+    <div class="schedule-row">
+        <div class="field">
+            <label for="start_time">Start at <span id="schedule-zone">server time · daily until complete</span></label>
+            <div class="time-input-group" id="time-group">
+                <input type="time" id="start_time">
+                <button type="button" class="time-action" id="btn-schedule" onclick="submitTask('schedule')">Schedule</button>
+                <button type="button" class="time-action time-action--save" id="btn-save" hidden onclick="saveEdit()"><svg class="ico icon" viewBox="0 0 24 24"><use href="#i-check"></use></svg> Save changes</button>
+            </div>
+        </div>
+        <div class="actions" id="btns-normal">
+            <button type="button" class="btn btn--start" onclick="submitTask('now')"><svg class="ico icon" viewBox="0 0 24 24"><use href="#i-download"></use></svg> Start now</button>
+        </div>
+        <div class="actions" id="btns-edit" hidden>
+            <button type="button" class="btn btn--ghost" onclick="cancelEdit()">Cancel</button>
+        </div>
+    </div>
+</section>
+
+<div class="section-head"><h2>Your queue</h2><span>Scheduled and active downloads</span></div>
+<p id="queue-notice" class="queue-notice" role="status" hidden></p>
+<div id="job-list" aria-label="Scheduled and active downloads">
+    <div class="empty" id="empty-state"><div class="empty-ico" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><use href="#i-download"></use></svg></div><p>No tasks yet</p><span>Paste a few links above to get started.</span></div>
+</div>
+
+<details id="completed-history" class="job-card">
+    <summary>Recently completed</summary>
+    <ul id="completed-list"><li>No completed tasks yet.</li></ul>
+</details>
+
+<div id="settings-modal" class="modal-overlay">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="modal-head">
+            <h2 id="settings-title">Download settings</h2>
+            <button type="button" class="icon-btn" aria-label="Close settings" title="Close" onclick="closeSettings()"><svg class="icon" viewBox="0 0 24 24"><use href="#i-close"></use></svg></button>
+        </div>
+        <div class="field-grid">
+            <div class="field">
+                <label for="set_conns">Connections / server</label>
+                <input type="number" id="set_conns" data-setting="connections_per_server" data-type="int" min="1" max="16" step="1">
+            </div>
+            <div class="field">
+                <label for="set_mss">Min segment size</label>
+                <input type="text" id="set_mss" data-setting="min_split_size" placeholder="8M" spellcheck="false">
+            </div>
+            <div class="field">
+                <label for="set_alloc">File allocation</label>
+                <select id="set_alloc" data-setting="file_allocation">
+                    <option value="none">None — no preallocation</option>
+                    <option value="falloc">Fast (falloc)</option>
+                    <option value="prealloc">Preallocate</option>
+                    <option value="trunc">Truncate</option>
+                </select>
+            </div>
+            <div class="field">
+                <label for="set_limit">Speed limit</label>
+                <input type="text" id="set_limit" data-setting="max_download_limit" placeholder="0 = unlimited" spellcheck="false">
+            </div>
+            <div class="field">
+                <label for="set_tries">Max tries</label>
+                <input type="number" id="set_tries" data-setting="max_tries" data-type="int" min="0" max="64" step="1">
+            </div>
+            <div class="field">
+                <label for="set_retry_wait">Retry wait (s)</label>
+                <input type="number" id="set_retry_wait" data-setting="retry_wait" data-type="int" min="0" max="600" step="1">
+            </div>
+        </div>
+        <details class="advanced">
+            <summary>Advanced options</summary>
+            <div class="field-grid">
+                <label class="check-field"><input type="checkbox" data-setting="check_certificate"> Verify TLS certificates</label>
+                <label class="check-field"><input type="checkbox" data-setting="remote_time"> Preserve remote timestamps</label>
+                <div class="field">
+                    <label for="set_ctimeout">Connect timeout (s)</label>
+                    <input type="number" id="set_ctimeout" data-setting="connect_timeout" data-type="int" min="1" max="600" step="1">
+                </div>
+                <div class="field">
+                    <label for="set_timeout">Timeout (s)</label>
+                    <input type="number" id="set_timeout" data-setting="timeout" data-type="int" min="1" max="600" step="1">
+                </div>
+                <div class="field">
+                    <label for="set_ua">User-Agent</label>
+                    <input type="text" id="set_ua" data-setting="user_agent" placeholder="Default" spellcheck="false">
+                </div>
+                <div class="field">
+                    <label for="set_ref">Referer</label>
+                    <input type="text" id="set_ref" data-setting="referer" placeholder="None" spellcheck="false">
+                </div>
+            </div>
+        </details>
+        <p class="help">Connections and segment size control parallel ranges. File allocation <span class="mono">none</span> avoids preallocation delays on network storage. Speed limit accepts <span class="mono">0</span> (unlimited) or values like <span class="mono">10M</span>. Changes apply to new downloads.</p>
+        <div class="actions" style="margin-top:18px;">
+            <button type="button" class="btn btn--ghost" onclick="closeSettings()">Cancel</button>
+            <button type="button" class="btn btn--primary" onclick="saveSettings()">Save settings</button>
+        </div>
+    </div>
+</div>
+
+<script src="static/app.js" defer></script>
+</body>
+</html>

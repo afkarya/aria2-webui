@@ -16,11 +16,22 @@ DEFAULT_HOST="127.0.0.1"
 DEFAULT_PORT=5000
 
 NONINTERACTIVE=0
+RECONFIGURE=0
 UNINSTALL=0
 HOST_ARG=""
 PORT_ARG=""
 RPC_URL_ARG=""
 SECRET_ARG=""
+SECRET_ARG_SET=0
+PYTHON_BIN=""
+NEW_RUNTIME=""
+BACKUP_DIR=""
+UPGRADE_COMMITTED=0
+RESTART_PREVIOUS=0
+ROLLBACK_ARMED=0
+REQUIRED_FILES=(aria2-webui.py requirements.txt templates/index.html static/app.css static/app.js)
+APP_FILES=("${REQUIRED_FILES[@]}" .env.example LICENSE)
+INSTALL_FILES=("${APP_FILES[@]}" .env .python-bin)
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 ORIG_ARGS=("$@")
@@ -40,11 +51,12 @@ Installs ${APP_NAME} to ${APP_DIR} and runs it as a background service.
 
 Options:
   --non-interactive   Ask no questions (defaults / existing config are used)
+  --reconfigure       Ask setup questions again instead of keeping existing settings
   --host HOST         Bind address for the web UI (default: ${DEFAULT_HOST})
   --port PORT         Port for the web UI (default: ${DEFAULT_PORT})
   --rpc-url URL       Existing aria2 JSON-RPC endpoint
   --rpc-secret SECRET Secret token for that existing RPC endpoint
-  --uninstall         Stop the service, delete ${APP_DIR} and its config
+  --uninstall         Stop the service and remove app files; keep config and data
   -h, --help          Show this help
 
 Supported distros: Debian/Ubuntu (apt), Arch (pacman), Fedora/RHEL (dnf),
@@ -55,28 +67,39 @@ EOF
 
 # ── Argument parsing ───────────────────────────────────────────────
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --non-interactive) NONINTERACTIVE=1; shift ;;
-    --host)           HOST_ARG="${2:?--host requires a value}"; shift 2 ;;
-    --port)           PORT_ARG="${2:?--port requires a value}"; shift 2 ;;
-    --rpc-url)        RPC_URL_ARG="${2:?--rpc-url requires a value}"; shift 2 ;;
-    --rpc-secret)     SECRET_ARG="${2:?--rpc-secret requires a value}"; shift 2 ;;
-    --uninstall)      UNINSTALL=1; shift ;;
-    -h|--help)        usage ;;
-    *) fail "Unknown option: $1 (see --help)" ;;
-  esac
-done
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --non-interactive) NONINTERACTIVE=1; shift ;;
+      --reconfigure)     RECONFIGURE=1; shift ;;
+      --host)            HOST_ARG="${2:?--host requires a value}"; shift 2 ;;
+      --port)            PORT_ARG="${2:?--port requires a value}"; shift 2 ;;
+      --rpc-url)         RPC_URL_ARG="${2:?--rpc-url requires a value}"; shift 2 ;;
+      --rpc-secret)
+        [ "$#" -ge 2 ] || fail "--rpc-secret requires a value."
+        SECRET_ARG="$2"; SECRET_ARG_SET=1; shift 2 ;;
+      --uninstall)       UNINSTALL=1; shift ;;
+      -h|--help)         usage ;;
+      *) fail "Unknown option: $1 (see --help)" ;;
+    esac
+  done
+  if [ "$RECONFIGURE" = 1 ] && { [ "$NONINTERACTIVE" = 1 ] || [ ! -t 0 ]; }; then
+    fail "--reconfigure requires an interactive terminal."
+  fi
+  [ -t 0 ] || NONINTERACTIVE=1
+}
 
 # ── Privilege check (re-run with sudo when needed) ─────────────────
 
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1; then
-    info "Re-running with sudo…"
-    exec sudo -E bash "$SCRIPT_DIR/$(basename "$0")" "${ORIG_ARGS[@]}"
+require_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      info "Re-running with sudo…"
+      exec sudo -E bash "$SCRIPT_DIR/$(basename "$0")" "${ORIG_ARGS[@]}"
+    fi
+    fail "Please run as root, e.g. 'sudo bash $0'."
   fi
-  fail "Please run as root, e.g. 'sudo bash $0'."
-fi
+}
 
 # ── Distro detection ───────────────────────────────────────────────
 
@@ -126,7 +149,7 @@ ask_yes() {  # ask_yes "prompt" [y|n] → 0 if yes
 ask_str() {     # ask_str "prompt" "default" → value on stdout
   local prompt="$1" default="$2" ans
   if [ -n "$default" ]; then prompt="$prompt [$default]"; fi
-  printf '%s: ' "$prompt"
+  printf '%s: ' "$prompt" >&2
   read -r ans || true
   printf '%s\n' "${ans:-$default}"
 }
@@ -136,14 +159,6 @@ gen_secret() {
     openssl rand -hex 16
   else
     head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'
-  fi
-}
-
-http_ok() {     # http_ok URL → 0 if server answers
-  if command -v curl >/dev/null 2>&1; then
-    curl -m 2 -fsS "$1" >/dev/null 2>&1
-  else
-    wget -qO- --timeout=3 "$1" >/dev/null 2>&1
   fi
 }
 
@@ -162,13 +177,14 @@ detect_rpc() {  # detect_rpc URL → echo none|open|secret
 }
 
 env_get() {     # env_get KEY .env → value
-  sed -n "s/^${1}=//p" "$2" 2>/dev/null | tail -n1 \
-    | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+  sed -n "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*//p" "$2" \
+    | sed -n "1{s/[[:space:]]*$//; s/^\"//; s/\"$//; s/^'//; s/'$//; p;}"
 }
 
 # ── Package installation ───────────────────────────────────────────
 
 install_packages() {
+  if [ "${PACKAGES_INSTALLED:-0}" = 1 ]; then return 0; fi
   case "$DISTRO" in
     apt)
       info "Installing aria2, Python and curl (apt)…"
@@ -198,70 +214,82 @@ install_packages() {
   esac
   command -v aria2c >/dev/null 2>&1 \
     || warn "aria2c not found after install — the app can only use an external RPC server."
+  PACKAGES_INSTALLED=1
 }
 
 # ── Application install + Python deps ──────────────────────────────
 
 install_deps() {
-  local reqs="$APP_DIR/requirements.txt"
-  if [ -x "$APP_DIR/venv/bin/python3" ]; then
-    ok "Reusing existing virtualenv."
-    PYTHON_BIN="$APP_DIR/venv/bin/python3"
-    "$PYTHON_BIN" -m pip install -q --upgrade pip || true
-    "$PYTHON_BIN" -m pip install -q -r "$reqs" \
-      || warn "Dependency upgrade failed — continuing with what is installed."
+  local reqs="$SCRIPT_DIR/requirements.txt" previous="$APP_DIR/venv/bin/python3"
+  if [ -f "$APP_DIR/.python-bin" ]; then
+    previous="$(cat "$APP_DIR/.python-bin")"
+  elif [ ! -x "$previous" ]; then
+    previous="$(command -v python3)"
+  fi
+  if cmp -s "$reqs" "$APP_DIR/requirements.txt" && python_ready "$previous"; then
+    ok "Reusing installed Python dependencies."
+    PYTHON_BIN="$previous"
     return
   fi
-  if python3 -m venv --help >/dev/null 2>&1; then
-    info "Creating Python virtualenv…"
-    if python3 -m venv "$APP_DIR/venv" 2>/dev/null && [ -x "$APP_DIR/venv/bin/python3" ]; then
-      PYTHON_BIN="$APP_DIR/venv/bin/python3"
-      "$PYTHON_BIN" -m pip install -q --upgrade pip || true
-      "$PYTHON_BIN" -m pip install -q -r "$reqs" \
-        || "$PYTHON_BIN" -m pip install -r "$reqs" \
-        || fail "Failed to install Python dependencies."
+
+  NEW_RUNTIME="$(mktemp -d "$APP_DIR/venv.XXXXXX")"
+  info "Preparing Python dependencies before restarting the service…"
+  if (umask 022; python3 -m venv "$NEW_RUNTIME"); then
+    finish_venv "$reqs"
+    return
+  fi
+  if [ "$DISTRO" != "opkg" ] && [ "${PACKAGES_INSTALLED:-0}" = 0 ]; then
+    install_packages
+    if (umask 022; python3 -m venv "$NEW_RUNTIME"); then
+      finish_venv "$reqs"
       return
     fi
-    warn "venv creation failed — falling back to system-wide pip."
-    rm -rf "$APP_DIR/venv"
+  fi
+  if [ -f "$SERVICE_PATH" ]; then
+    fail "Could not prepare an isolated Python environment. Install your distro's Python venv support, then rerun setup. The current service was left running."
   fi
   warn "python3-venv unavailable — installing dependencies system-wide."
   PYTHON_BIN="$(command -v python3 || true)"
   [ -n "$PYTHON_BIN" ] || fail "python3 is not installed."
-  pip3 install -q --break-system-packages -r "$reqs" 2>/dev/null && return
-  pip3 install -q -r "$reqs" 2>/dev/null && return
-  pip install -q --break-system-packages -r "$reqs" 2>/dev/null && return
-  pip install -q -r "$reqs" || fail "Failed to install Python dependencies."
+  "$PYTHON_BIN" -m pip install -r "$reqs" \
+    || "$PYTHON_BIN" -m pip install --break-system-packages -r "$reqs" \
+    || fail "Failed to install Python dependencies."
+  python_ready "$PYTHON_BIN" || fail "Could not load the installed Python dependencies."
 }
 
-install_into_opt() {
-  local req
-  for req in aria2-webui.py requirements.txt; do
-    [ -f "$SCRIPT_DIR/$req" ] \
-      || fail "Missing $req in $SCRIPT_DIR — run this script from the project directory."
+finish_venv() {
+  chmod 755 "$NEW_RUNTIME"
+  PYTHON_BIN="$NEW_RUNTIME/bin/python3"
+  (umask 022; "$PYTHON_BIN" -m pip install -r "$1") || fail "Could not prepare Python dependencies."
+  python_ready "$PYTHON_BIN" || fail "Could not load the installed Python dependencies."
+}
+
+python_ready() {
+  [ -x "$1" ] && "$1" -B -c 'import flask, flask_apscheduler, requests, waitress' >/dev/null 2>&1
+}
+
+install_app_files() {
+  local file
+  for file in "${APP_FILES[@]}"; do
+    if [ -f "$SCRIPT_DIR/$file" ] && [ "$SCRIPT_DIR" != "$APP_DIR" ]; then
+      mkdir -p "$(dirname "$APP_DIR/$file")"
+      install -m 644 "$SCRIPT_DIR/$file" "$APP_DIR/$file"
+    fi
   done
-  mkdir -p "$APP_DIR"
-  if command -v systemctl >/dev/null 2>&1 && systemctl -q is-active "$SERVICE_NAME" 2>/dev/null; then
-    systemctl stop "$SERVICE_NAME" || true
-  elif [ -e "/etc/init.d/${SERVICE_NAME}" ]; then
-    "/etc/init.d/${SERVICE_NAME}" stop 2>/dev/null || true
-  fi
-  cp -f "$SCRIPT_DIR/aria2-webui.py" "$SCRIPT_DIR/requirements.txt" "$APP_DIR/"
-  [ -f "$SCRIPT_DIR/.env.example" ] && cp -f "$SCRIPT_DIR/.env.example" "$APP_DIR/" || true
-  [ -f "$SCRIPT_DIR/LICENSE" ] && cp -f "$SCRIPT_DIR/LICENSE" "$APP_DIR/" || true
-  ok "Copied app files to $APP_DIR."
-  install_deps
+  printf '%s\n' "$PYTHON_BIN" > "$APP_DIR/.python-bin"
 }
 
 # ── Configuration decision ─────────────────────────────────────────
 
-CONFIG_HOST="" CONFIG_PORT="" CONFIG_RPC="" CONFIG_SECRET="" MODE="builtin"
+CONFIG_HOST="" CONFIG_PORT="" CONFIG_RPC="" CONFIG_SECRET="" MODE="managed"
 
 decide_config() {
-  local prior_host prior_port prior_rpc prior_secret prior_rpc_port prior_db prior_stall
-  local detected keep default_ons expose_default
+  local prior_host prior_port prior_rpc prior_secret prior_rpc_port prior_db prior_stall prior_mode
+  local detected default_ons expose_default
   prior_host=""; prior_port=""; prior_rpc=""; prior_secret=""
   prior_rpc_port=""; prior_db=""; prior_stall=""
+  prior_mode=""
+  KEEP_CONFIG=0
   if [ -f "$APP_DIR/.env" ]; then
     prior_rpc="$(env_get ARIA2_RPC "$APP_DIR/.env")"
     prior_secret="$(env_get ARIA2_SECRET "$APP_DIR/.env")"
@@ -271,25 +299,37 @@ decide_config() {
     prior_rpc_port="$(env_get ARIA2_PORT "$APP_DIR/.env")"
     prior_db="$(env_get DB_FILE "$APP_DIR/.env")"
     prior_stall="$(env_get DOWNLOAD_STALL_SECONDS "$APP_DIR/.env")"
+    prior_mode="$(env_get ARIA2_MODE "$APP_DIR/.env")"
   fi
-
-  keep=0
-  if [ -n "$prior_rpc$prior_secret" ] && [ "$NONINTERACTIVE" = 0 ] \
-     && [ -z "$HOST_ARG$PORT_ARG$RPC_URL_ARG$SECRET_ARG" ]; then
-    if ask_yes "Existing configuration found in ${APP_DIR}/.env. Keep it?" y; then
-      keep=1
-    fi
+  if [ "$RECONFIGURE" = 0 ] && { [ -f "$APP_DIR/.env" ] || [ -f "$APP_DIR/aria2-webui.py" ]; }; then
+    KEEP_CONFIG=1
   fi
 
   CONFIG_HOST="${HOST_ARG:-${prior_host:-$DEFAULT_HOST}}"
   CONFIG_PORT="${PORT_ARG:-${prior_port:-$DEFAULT_PORT}}"
-  case "$CONFIG_PORT" in *[!0-9]*) CONFIG_PORT="$DEFAULT_PORT";; esac
+  [[ "$CONFIG_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$CONFIG_PORT >= 1 && 10#$CONFIG_PORT <= 65535 )) \
+    || fail "Port must be between 1 and 65535."
+  CONFIG_PORT="$((10#$CONFIG_PORT))"
   CONFIG_RPC_PORT="${prior_rpc_port:-6800}"
-  CONFIG_DB_FILE="${prior_db:-${APP_DIR}/aria_tasks.json}"
+  CONFIG_DB_FILE="${prior_db:-$APP_DIR/aria_tasks.json}"
   CONFIG_STALL="${prior_stall:-300}"
+  local managed_rpc="http://localhost:${CONFIG_RPC_PORT}/jsonrpc"
+  CONFIG_SECRET="$prior_secret"
+  if [ "$SECRET_ARG_SET" = 1 ]; then CONFIG_SECRET="$SECRET_ARG"; fi
 
-  if [ "$keep" = 1 ]; then
-    CONFIG_RPC="$prior_rpc"; CONFIG_SECRET="$prior_secret"
+  if [ "$KEEP_CONFIG" = 1 ]; then
+    info "Keeping existing settings (use --reconfigure to change them)."
+    CONFIG_RPC="${RPC_URL_ARG:-${prior_rpc:-$DEFAULT_RPC_URL}}"
+    if [ -n "$RPC_URL_ARG" ] && [ "$RPC_URL_ARG" != "$prior_rpc" ]; then
+      MODE="external"
+    elif [ -n "$prior_mode" ]; then
+      MODE="$prior_mode"
+    else
+      case "$CONFIG_RPC" in
+        "$managed_rpc"|"http://127.0.0.1:${CONFIG_RPC_PORT}/jsonrpc"|"http://[::1]:${CONFIG_RPC_PORT}/jsonrpc") MODE="auto" ;;
+        *) MODE="external" ;;
+      esac
+    fi
     return
   fi
 
@@ -298,7 +338,14 @@ decide_config() {
 
   # ── Non-interactive mode ─────────────────────────────────────
   if [ "$NONINTERACTIVE" = 1 ]; then
-    CONFIG_SECRET="${SECRET_ARG:-$prior_secret}"
+    if [ -n "$prior_mode" ] && [ -z "$RPC_URL_ARG" ]; then
+      MODE="$prior_mode"
+      return
+    fi
+    if [ -n "$RPC_URL_ARG" ]; then
+      MODE="external"
+      return
+    fi
     case "$detected" in
       open)
         MODE="external"; CONFIG_SECRET=""
@@ -310,13 +357,13 @@ decide_config() {
         fi
         ;;
       none)
-        if [ "$CONFIG_RPC" != "$DEFAULT_RPC_URL" ]; then
+        if [ "$CONFIG_RPC" != "$DEFAULT_RPC_URL" ] && [ "$CONFIG_RPC" != "$managed_rpc" ]; then
           # A previously configured (or CLI-supplied) custom endpoint may just
           # be down right now — keep it instead of switching to built-in aria2.
           MODE="external"
         else
-          CONFIG_RPC="$DEFAULT_RPC_URL"
-          MODE="builtin"
+          CONFIG_RPC="$managed_rpc"
+          MODE="managed"
           CONFIG_SECRET="${CONFIG_SECRET:-$(gen_secret)}"
         fi
         ;;
@@ -329,45 +376,48 @@ decide_config() {
     info "No aria2 RPC server detected at $CONFIG_RPC."
     # A previously configured external RPC may simply be down right now —
     # default to keeping it rather than silently switching to built-in aria2.
-    if [ -n "$prior_rpc" ] && [ "$prior_rpc" != "$DEFAULT_RPC_URL" ]; then
+    if [ "$prior_mode" = "external" ] || [ -n "$RPC_URL_ARG" ] \
+       || { [ -n "$prior_rpc" ] && [ "$prior_rpc" != "$DEFAULT_RPC_URL" ] && [ "$prior_rpc" != "$managed_rpc" ]; }; then
       default_ons="y"
     else
       default_ons="n"
     fi
   else
-    info "Detected an aria2 RPC server at $CONFIG_RPC${detected:+ (it uses a secret token)}."
+    info "Detected an aria2 RPC server at $CONFIG_RPC ($detected)."
     default_ons="y"
   fi
 
   if ask_yes "Is an aria2 RPC server already running?" "$default_ons"; then
     MODE="external"
     CONFIG_RPC="$(ask_str "RPC endpoint URL" "$CONFIG_RPC")"
-    if [ "$detected" != "open" ] && [ -z "$SECRET_ARG" ]; then
-      CONFIG_SECRET="$(ask_str "RPC secret token (leave empty if none)" "${prior_secret:-}")"
-    else
-      CONFIG_SECRET="${SECRET_ARG:-$prior_secret}"
+    if [ "$SECRET_ARG_SET" = 0 ]; then
+      local entered_secret
+      printf 'RPC secret token (hidden; Enter keeps any existing token): ' >&2
+      read -rs entered_secret || true
+      printf '\n' >&2
+      CONFIG_SECRET="${entered_secret:-$prior_secret}"
     fi
   else
-    MODE="builtin"
-    CONFIG_RPC="$DEFAULT_RPC_URL"
-    CONFIG_SECRET="$(gen_secret)"
+    MODE="managed"
+    CONFIG_RPC="$managed_rpc"
+    CONFIG_SECRET="${CONFIG_SECRET:-$(gen_secret)}"
     info "Using the app's built-in aria2 (it starts and supervises its own daemon)."
   fi
 
-  if [ "$prior_host" = "0.0.0.0" ]; then expose_default=y; else expose_default=n; fi
+  case "$prior_host" in ''|127.*|localhost|::1) expose_default=n;; *) expose_default=y;; esac
   if ask_yes "Expose the web UI beyond this machine (0.0.0.0)?" "$expose_default"; then
-    CONFIG_HOST="${HOST_ARG:-0.0.0.0}"
+    if [ "$expose_default" = y ]; then CONFIG_HOST="${HOST_ARG:-$prior_host}"
+    else CONFIG_HOST="${HOST_ARG:-0.0.0.0}"
+    fi
   else
-    CONFIG_HOST="${HOST_ARG:-${prior_host:-127.0.0.1}}"
+    CONFIG_HOST="${HOST_ARG:-127.0.0.1}"
   fi
 }
 
 # ── Write .env ─────────────────────────────────────────────────────
 
-# Variables setup.sh owns. Their values are refreshed on every run; every
-# other variable already present in .env is carried over unchanged, so an
-# upgrade never drops custom settings someone added by hand.
-MANAGED_ENV_KEYS="ARIA2_RPC ARIA2_SECRET ARIA2_PORT DB_FILE DOWNLOAD_STALL_SECONDS HOST PORT"
+# Managed settings are written afresh. Other values in .env are preserved.
+MANAGED_ENV_KEYS="ARIA2_MODE ARIA2_RPC ARIA2_SECRET ARIA2_PORT DB_FILE DOWNLOAD_STALL_SECONDS HOST PORT"
 
 write_env() {
   local prior="$APP_DIR/.env" tmp line key pending=""
@@ -377,8 +427,8 @@ write_env() {
   {
     printf '# Updated by %s/setup.sh — edit and restart the service to apply.\n' "$APP_NAME"
     printf '# Managed values are refreshed on each run; other variables are preserved.\n\n'
-    printf '# aria2 JSON-RPC endpoint. Empty ARIA2_SECRET with this default endpoint\n'
-    printf '# means the web UI manages its own built-in aria2c daemon.\n'
+    printf '# aria2 JSON-RPC mode and endpoint\n'
+    printf 'ARIA2_MODE=%s\n' "$MODE"
     printf 'ARIA2_RPC=%s\n' "$CONFIG_RPC"
     printf 'ARIA2_SECRET=%s\n' "$CONFIG_SECRET"
     printf 'ARIA2_PORT=%s\n\n' "$CONFIG_RPC_PORT"
@@ -401,6 +451,8 @@ write_env() {
       case "$line" in
         *=*)
           key="${line%%=*}"
+          key="${key#"${key%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
           case " $MANAGED_ENV_KEYS " in
             *" $key "*) pending=""; continue ;;
           esac
@@ -412,8 +464,8 @@ write_env() {
     done < "$prior" >> "$tmp"
   fi
 
+  chmod 600 "$tmp"
   mv -f "$tmp" "$prior"
-  chmod 600 "$prior"
   ok "Wrote configuration to $prior (custom variables preserved)."
 }
 
@@ -421,7 +473,7 @@ write_env() {
 
 install_service() {
   if [ "$DISTRO" = "opkg" ]; then
-    cat > "/etc/init.d/${SERVICE_NAME}" <<'EOF'
+    cat > "$SERVICE_PATH" <<'EOF'
 #!/bin/sh /etc/rc.common
 START=99
 STOP=10
@@ -429,22 +481,23 @@ USE_PROCD=1
 
 start_service() {
   procd_open_instance
-  procd_set_param command PYTHON_BIN
+  procd_set_param command /bin/sh -c 'cd /opt/aria2-webui && exec "$@"' aria2-webui PYTHON_BIN
   procd_append_param command /opt/aria2-webui/aria2-webui.py
   procd_set_param env PYTHONUNBUFFERED=1
+  procd_set_param term_timeout 30
   procd_set_param respawn
   procd_set_param stdout 1
   procd_set_param stderr 1
   procd_close_instance
 }
 EOF
-    sed -i "s|PYTHON_BIN|${PYTHON_BIN}|" "/etc/init.d/${SERVICE_NAME}"
-    chmod +x "/etc/init.d/${SERVICE_NAME}"
-    ok "Wrote OpenWrt init script /etc/init.d/${SERVICE_NAME}."
+    sed -i "s|PYTHON_BIN|${PYTHON_BIN}|" "$SERVICE_PATH"
+    chmod +x "$SERVICE_PATH"
+    ok "Wrote OpenWrt init script $SERVICE_PATH."
     return
   fi
 
-  cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+  cat > "$SERVICE_PATH" <<EOF
 [Unit]
 Description=Aria2 Web UI (scheduling download manager)
 After=network-online.target
@@ -459,37 +512,193 @@ ExecStart=${PYTHON_BIN} ${APP_DIR}/aria2-webui.py
 Restart=always
 RestartSec=3
 
-# Environment variables (helps with path expansion)
 Environment=PYTHONUNBUFFERED=1
+KillMode=mixed
 TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
 EOF
-  ok "Wrote systemd unit /etc/systemd/system/${SERVICE_NAME}.service."
+  ok "Wrote systemd unit $SERVICE_PATH."
 }
 
 # ── Start + verify ─────────────────────────────────────────────────
 
-start_and_verify() {
+service_action() {
   if [ "$DISTRO" = "opkg" ]; then
-    "/etc/init.d/${SERVICE_NAME}" enable
-    "/etc/init.d/${SERVICE_NAME}" start
+    "$SERVICE_PATH" "$1"
   else
-    systemctl daemon-reload
-    systemctl enable --now "$SERVICE_NAME"
+    systemctl "$1" "$SERVICE_NAME"
   fi
+}
 
+reload_services() {
+  [ "$DISTRO" = "opkg" ] || systemctl daemon-reload
+}
+
+service_running() {
+  [ -f "$SERVICE_PATH" ] || return 1
+  if [ "$DISTRO" = "opkg" ]; then
+    service_action status >/dev/null 2>&1
+  else
+    systemctl -q is-active "$SERVICE_NAME"
+  fi
+}
+
+wait_for_procd_stop() {
+  local state i
+  for ((i=0; i<32; i++)); do
+    state="$(service_action status 2>&1)" || true
+    case "$state" in
+      inactive) return 0 ;;
+      running*|"not running"|"active with no instances") sleep 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+start_and_verify() {
+  reload_services || return 1
+  service_action start || return 1
   info "Waiting for the web UI on port $CONFIG_PORT…"
-  local i
+  local i probe_host="$CONFIG_HOST" url reply
+  case "$probe_host" in
+    0.0.0.0) probe_host=127.0.0.1 ;;
+    ::) probe_host='[::1]' ;;
+    *:*) probe_host="[$probe_host]" ;;
+  esac
+  url="http://${probe_host}:${CONFIG_PORT}/health"
   for i in $(seq 1 30); do
-    if http_ok "http://127.0.0.1:${CONFIG_PORT}/health"; then
-      ok "Web UI is responding on port $CONFIG_PORT."
-      return 0
+    if service_running && reply="$(curl --noproxy '*' -m 7 -sS "$url" 2>/dev/null)"; then
+      if grep -Eq '"aria2_rpc"[[:space:]]*:[[:space:]]*true' <<< "$reply"; then
+        ok "Web UI and aria2 RPC are ready."
+        service_action enable || return 1
+        return
+      fi
+      if [ "$ACCEPT_RPC_OUTAGE" = 1 ] && grep -Eq '"aria2_rpc"[[:space:]]*:[[:space:]]*false' <<< "$reply"; then
+        warn "The updated web UI is running. The existing external aria2 endpoint is still offline."
+        RPC_OFFLINE=1
+        service_action enable || return 1
+        return
+      fi
     fi
     sleep 1
   done
-  warn "The web UI did not answer on port $CONFIG_PORT yet — check the service logs below."
+  warn "The web UI or aria2 RPC did not become ready. Check the service logs."
+  return 1
+}
+
+backup_installation() {
+  local file
+  BACKUP_DIR="$(mktemp -d "$APP_DIR/.upgrade.XXXXXX")"
+  for file in "${INSTALL_FILES[@]}"; do
+    if [ -f "$APP_DIR/$file" ]; then
+      mkdir -p "$(dirname "$BACKUP_DIR/$file")"
+      cp -p "$APP_DIR/$file" "$BACKUP_DIR/$file"
+    fi
+  done
+  if [ -f "$SERVICE_PATH" ]; then
+    cp -p "$SERVICE_PATH" "$BACKUP_DIR/service"
+  fi
+}
+
+rollback_installation() {
+  local file restored=0
+  warn "Setup failed after switching releases. Restoring the previous installation."
+  if [ -f "$SERVICE_PATH" ]; then
+    service_action stop >/dev/null 2>&1 || {
+      if service_running; then
+        warn "The updated service could not be stopped."
+        return 1
+      fi
+    }
+    if [ "$DISTRO" = "opkg" ] && ! wait_for_procd_stop; then
+      warn "Could not confirm that the updated service stopped."
+      return 1
+    fi
+  fi
+  for file in "${INSTALL_FILES[@]}"; do
+    if [ -f "$BACKUP_DIR/$file" ]; then
+      mkdir -p "$(dirname "$APP_DIR/$file")" &&
+        cp -p "$BACKUP_DIR/$file" "$APP_DIR/$file" || restored=1
+    else
+      rm -f "$APP_DIR/$file" || restored=1
+    fi
+  done
+  if [ -f "$BACKUP_DIR/service" ]; then
+    cp -p "$BACKUP_DIR/service" "$SERVICE_PATH" || restored=1
+  else
+    rm -f "$SERVICE_PATH" || restored=1
+  fi
+  reload_services || restored=1
+  if [ "$RESTART_PREVIOUS" = 1 ] && [ "$restored" = 0 ]; then
+    if service_action start; then
+      ok "Restarted the previous service."
+    else
+      restored=1
+    fi
+  fi
+  return "$restored"
+}
+
+remove_unused_runtime() {
+  local python="$1" runtime backup
+  case "$python" in
+    "$APP_DIR"/venv/bin/python3|"$APP_DIR"/venv.??????/bin/python3) ;;
+    *) return 0 ;;
+  esac
+  runtime="${python%/bin/python3}"
+  [ "${runtime%/*}" = "$APP_DIR" ] || return 0
+  [ ! -L "$runtime" ] && [ -f "$runtime/pyvenv.cfg" ] || return 0
+
+  for backup in "$APP_DIR"/.upgrade.??????; do
+    [ -d "$backup" ] || continue
+    if grep -Fxq -- "$python" "$backup/.python-bin" 2>/dev/null \
+       || grep -Fq -- "$python" "$backup/service" 2>/dev/null; then
+      return 0
+    fi
+  done
+
+  if rm -rf -- "$runtime"; then
+    info "Removed unused Python environment: $runtime"
+  else
+    warn "Could not remove unused Python environment: $runtime"
+  fi
+}
+
+finish_setup() {
+  local result="$1" keep_runtime=0 previous_python=""
+  trap - EXIT INT TERM
+  if [ "$result" != 0 ] && [ "$ROLLBACK_ARMED" = 1 ] && [ "$UPGRADE_COMMITTED" = 0 ]; then
+    if ! rollback_installation; then
+      keep_runtime=1
+      warn "Automatic rollback was incomplete. Recovery files are in $BACKUP_DIR."
+    fi
+  fi
+  if [ -n "$NEW_RUNTIME" ] && [ "$keep_runtime" = 0 ] \
+      && { [ "$UPGRADE_COMMITTED" = 0 ] || [ "$PYTHON_BIN" != "$NEW_RUNTIME/bin/python3" ]; }; then
+    rm -rf "$NEW_RUNTIME"
+  fi
+  if [ -n "$BACKUP_DIR" ]; then
+    if [ "$keep_runtime" = 0 ] && [ "$result" = 0 ]; then
+      if [ -f "$BACKUP_DIR/.python-bin" ]; then
+        previous_python="$(cat "$BACKUP_DIR/.python-bin")"
+      elif grep -Fq -- "$APP_DIR/venv/bin/python3" "$BACKUP_DIR/service" 2>/dev/null; then
+        previous_python="$APP_DIR/venv/bin/python3"
+      fi
+      if rm -rf "$BACKUP_DIR"; then
+        if [ "$UPGRADE_COMMITTED" = 1 ] && [ "$previous_python" != "$PYTHON_BIN" ]; then
+          remove_unused_runtime "$previous_python"
+        fi
+      else
+        warn "Could not remove private setup backup: $BACKUP_DIR"
+      fi
+    else
+      info "Private setup backup: $BACKUP_DIR"
+    fi
+  fi
+  exit "$result"
 }
 
 # ── Summary ────────────────────────────────────────────────────────
@@ -500,8 +709,10 @@ web_url() {
     ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     [ -n "$ip" ] || ip="<this-machine-ip>"
     printf 'http://%s:%s' "$ip" "$CONFIG_PORT"
+  elif [[ "$CONFIG_HOST" == *:* ]]; then
+    printf 'http://[%s]:%s' "$CONFIG_HOST" "$CONFIG_PORT"
   else
-    printf 'http://127.0.0.1:%s' "$CONFIG_PORT"
+    printf 'http://%s:%s' "$CONFIG_HOST" "$CONFIG_PORT"
   fi
 }
 
@@ -512,9 +723,11 @@ download_mode() {
     else
       printf 'using existing RPC at %s (no secret)' "$CONFIG_RPC"
     fi
-  else
+  elif [ "$MODE" = "managed" ]; then
     printf 'managed by the app (built-in aria2c, %s)' \
       "$([ -n "$CONFIG_SECRET" ] && echo "secret set" || echo "no secret")"
+  else
+    printf 'auto-detecting aria2 at %s' "$CONFIG_RPC"
   fi
 }
 
@@ -529,10 +742,16 @@ summary() {
   fi
 
   printf '\n'
-  ok "aria2-webui is installed and running."
+  if [ "$RPC_OFFLINE" = 1 ]; then
+    warn "aria2-webui is installed; downloads will resume when the external aria2 reconnects."
+  elif [ "$1" = 0 ]; then
+    ok "aria2-webui is installed and ready."
+  else
+    warn "aria2-webui is installed but not ready."
+  fi
   printf '\n'
-  info "Web UI:    %s" "$(web_url)"
-  info "Downloads: %s" "$(download_mode)"
+  info "Web UI:    $(web_url)"
+  info "Downloads: $(download_mode)"
   printf '\n'
   printf '  Check status:  %s\n' "$status_cmd"
   printf '  Live logs:     %s\n' "$log_cmd"
@@ -551,36 +770,117 @@ summary() {
 # ── Uninstall ──────────────────────────────────────────────────────
 
 do_uninstall() {
+  local DISTRO=systemd SERVICE_PATH state file
   info "Stopping and removing services…"
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
-    rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
-    systemctl daemon-reload || true
+  SERVICE_PATH="$(service_path)"
+  if [ -e "$SERVICE_PATH" ]; then
+    service_action stop || warn "systemd reported an error while stopping $SERVICE_NAME."
+    state="$(systemctl show --property=ActiveState --value "$SERVICE_NAME")" \
+      || fail "Could not verify that $SERVICE_NAME stopped; installation kept."
+    case "$state" in
+      inactive|failed) ;;
+      *) fail "$SERVICE_NAME is still $state; installation kept." ;;
+    esac
+    service_action disable || fail "Could not disable $SERVICE_NAME; installation kept."
+    rm -f "$SERVICE_PATH"
+    reload_services
   fi
-  if [ -e "/etc/init.d/${SERVICE_NAME}" ]; then
-    "/etc/init.d/${SERVICE_NAME}" stop 2>/dev/null || true
-    "/etc/init.d/${SERVICE_NAME}" disable 2>/dev/null || true
-    rm -f "/etc/init.d/${SERVICE_NAME}"
+
+  DISTRO=opkg
+  SERVICE_PATH="$(service_path)"
+  if [ -e "$SERVICE_PATH" ]; then
+    service_action stop || warn "procd reported an error while stopping $SERVICE_NAME."
+    wait_for_procd_stop || fail "Could not confirm that $SERVICE_NAME stopped; installation kept."
+    service_action disable || fail "Could not disable $SERVICE_NAME; installation kept."
+    rm -f "$SERVICE_PATH"
   fi
-  rm -rf "$APP_DIR"
-  ok "Uninstalled ${APP_NAME}. Installed packages (aria2, python3, curl) were left untouched."
+  if [ -f "$APP_DIR/.python-bin" ]; then
+    remove_unused_runtime "$(cat "$APP_DIR/.python-bin")"
+  fi
+  for file in "${APP_FILES[@]}" .python-bin; do
+    rm -f "$APP_DIR/$file"
+  done
+  rmdir "$APP_DIR/templates" "$APP_DIR/static" 2>/dev/null || true
+  remove_unused_runtime "$APP_DIR/venv/bin/python3"
+  ok "Uninstalled ${APP_NAME}. Configuration, downloads, task data and installed packages were kept."
 }
 
 # ── Main ───────────────────────────────────────────────────────────
 
+service_path() {
+  if [ "$DISTRO" = "opkg" ]; then
+    printf '/etc/init.d/%s\n' "$SERVICE_NAME"
+  else
+    printf '/etc/systemd/system/%s.service\n' "$SERVICE_NAME"
+  fi
+}
+
+lock_setup() {
+  if [ -d "$APP_DIR" ] && command -v flock >/dev/null 2>&1; then
+    exec 9>"$APP_DIR/.setup.lock"
+    flock -n 9 || fail "Another setup is already running."
+  fi
+}
+
 main() {
+  parse_args "$@"
+  require_root
   if [ "$UNINSTALL" = 1 ]; then
+    lock_setup
     do_uninstall
     return
   fi
   detect_distro
-  install_packages
-  install_into_opt
+  SERVICE_PATH="$(service_path)"
+  local file
+  for file in "${REQUIRED_FILES[@]}"; do
+    [ -f "$SCRIPT_DIR/$file" ] || fail "Missing $file in $SCRIPT_DIR — run setup from the project directory."
+  done
+  mkdir -p "$APP_DIR"
+  lock_setup
+  trap 'finish_setup "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    install_packages
+  fi
   decide_config
+  case "$MODE" in
+    managed|auto)
+      if ! command -v aria2c >/dev/null 2>&1 && [ "$(detect_rpc "$CONFIG_RPC")" = "none" ]; then
+        install_packages
+      fi
+      ;;
+    external) ;;
+    *) fail "ARIA2_MODE must be auto, managed or external. Check $APP_DIR/.env." ;;
+  esac
+  install_deps
+  ACCEPT_RPC_OUTAGE=0 RPC_OFFLINE=0
+  if service_running; then
+    RESTART_PREVIOUS=1
+    if [ "$KEEP_CONFIG" = 1 ] && [ "$MODE" = "external" ] && [ -z "$RPC_URL_ARG" ] \
+       && [ "$SECRET_ARG_SET" = 0 ] && [ "$(detect_rpc "$CONFIG_RPC")" = "none" ]; then
+      ACCEPT_RPC_OUTAGE=1
+    fi
+  fi
+
+  backup_installation
+  ROLLBACK_ARMED=1
+  if [ "$RESTART_PREVIOUS" = 1 ] || { [ "$DISTRO" != "opkg" ] && [ -f "$SERVICE_PATH" ]; }; then
+    service_action stop || fail "Could not stop the existing ${SERVICE_NAME} service."
+    if [ "$DISTRO" = "opkg" ] && ! wait_for_procd_stop; then
+      fail "Could not confirm that the existing ${SERVICE_NAME} service stopped."
+    fi
+  fi
+  install_app_files
   write_env
   install_service
-  start_and_verify
-  summary
+  start_and_verify || return 1
+  UPGRADE_COMMITTED=1
+  summary 0
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
